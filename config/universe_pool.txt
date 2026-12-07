@@ -1,0 +1,7 @@
+# Pool for the yfinance fallback of `scanner ingest-universe` (only used when
+# MASSIVE_API_KEY is not set, or with --source yfinance).
+# One ticker per line; '#' starts a comment.  SPY and the SPDR sector ETFs are
+# always added automatically.  Aim for ~1,000 liquid US common stocks/ETFs,
+# e.g. paste the current Russell 1000 constituents.
+# NOTE: yfinance only has currently-listed tickers -> survivorship bias.
+# The Massive path (grouped daily) needs no list and has no survivorship bias.

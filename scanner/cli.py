@@ -3457,6 +3457,247 @@ def run_discovery_backtests_cmd() -> None:
     console.print(f"[cyan]Discovery backtests: {processed} candidates processed[/cyan]")
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Dynamic multi-factor agent (Kakushadze & Serur) — research layer.
+# Separate from the validated scan: nothing below changes scan labels, the
+# regime gate, VALIDATED_PARENTS or the `prices` table.
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _agent_config(
+    delay: int, n_addv: int, d_addv: int, d_r: int, factors: str, combine: str,
+    ic: float, horizon: int, book: float, adv_frac: float, cost_bps: float,
+    covariance: str, trade_every: int, start: Optional[str], end: Optional[str],
+    include_etfs: bool = False, ic_horizons: tuple[int, ...] = (1, 5, 20),
+):
+    from scanner.backtest.agent_runner import AgentConfig
+    from scanner.portfolio.optimizer import OptimizerConfig
+    from scanner.signals.alpha_engine import AlphaConfig, ALL_FACTORS
+
+    names = tuple(f.strip() for f in factors.split(",") if f.strip())
+    bad = [f for f in names if f not in ALL_FACTORS]
+    if bad:
+        console.print(f"[red]Unknown factor(s): {', '.join(bad)}. Choose from {', '.join(ALL_FACTORS)}[/red]")
+        raise typer.Exit(1)
+    return AgentConfig(
+        start=start, end=end, delay=delay, n_addv=n_addv, d_addv=d_addv, d_r=d_r,
+        trade_every=trade_every, stocks_only=not include_etfs, ic_horizons=ic_horizons,
+        alpha=AlphaConfig(factors=names, combine=combine, ic=ic, horizon=horizon),
+        opt=OptimizerConfig(target_cost_bps=cost_bps, covariance=covariance,
+                            max_adv_frac=adv_frac, book_size=book),
+    )
+
+
+_FACTORS_DEFAULT = "relative_strength,residual_momentum,divergence,rotation"
+
+
+@app.command("ingest-universe")
+def ingest_universe_cmd(
+    days: Annotated[int, typer.Option(help="Calendar days of history to backfill (Massive plan caps at ~2 years)")] = 725,
+    min_dollar_volume: Annotated[float, typer.Option(help="Drop rows with close*volume below this (Massive only)")] = 5e6,
+    source: Annotated[str, typer.Option(help="auto | massive | yfinance")] = "auto",
+    reference: Annotated[bool, typer.Option("--reference", help="Only refresh ticker types (stock vs ETF) from Massive")] = False,
+) -> None:
+    """Fetch the broad liquid-stock pool into universe_prices (grouped daily via Massive,
+    or config/universe_pool.txt via yfinance)."""
+    from datetime import timedelta
+    from scanner.db import get_connection
+    from scanner.ingest.prices import _get_massive_key
+    from scanner.ingest.universe import (
+        ingest_pool_massive, ingest_pool_yfinance, load_pool_list, ingest_ticker_reference,
+    )
+
+    if reference:
+        key = _get_massive_key()
+        if not key:
+            console.print("[red]MASSIVE_API_KEY not set.[/red]")
+            raise typer.Exit(1)
+        console.print("Fetching common-stock and ADR ticker lists (active + delisted), "
+                      "~12 s per page of 1,000…")
+        with get_connection() as conn:
+            console.print(ingest_ticker_reference(conn, key))
+        return
+
+    end = date.today()
+    start = end - timedelta(days=days)
+    key = _get_massive_key()
+    use = source if source != "auto" else ("massive" if key else "yfinance")
+    with get_connection() as conn:
+        if use == "massive":
+            if not key:
+                console.print("[red]MASSIVE_API_KEY not set.[/red]")
+                raise typer.Exit(1)
+            console.print(f"Massive grouped-daily backfill {start} → {end} "
+                          "(~6 s per missing trading day; re-runs skip days already loaded)")
+            try:
+                out = ingest_pool_massive(conn, start, end, key, min_dollar_volume)
+            except RuntimeError as exc:
+                console.print(f"[red]{exc}[/red]")
+                raise typer.Exit(1)
+        else:
+            pool = load_pool_list()
+            if len(pool) <= 12:
+                console.print("[red]config/universe_pool.txt is missing or empty — "
+                              "add one ticker per line for the yfinance fallback.[/red]")
+                raise typer.Exit(1)
+            console.print(f"yfinance pool ingest: {len(pool)} tickers "
+                          "[yellow](survivorship bias: listed tickers only)[/yellow]")
+            out = ingest_pool_yfinance(conn, pool, start, end)
+    console.print(out)
+
+
+@app.command("universe")
+def universe_cmd(
+    n_addv: Annotated[int, typer.Option(help="Universe size (top N by ADDV)")] = 50,
+    d_addv: Annotated[int, typer.Option(help="ADDV averaging window (days)")] = 20,
+    d_r: Annotated[int, typer.Option(help="Rebalance universe every N trading days")] = 20,
+    persist: Annotated[bool, typer.Option(help="Write rankings to universe_membership")] = True,
+    include_etfs: Annotated[bool, typer.Option("--include-etfs", help="Don't filter to common stock / ADRs")] = False,
+) -> None:
+    """Show the dynamic universe the agent would trade on the next session."""
+    from scanner.db import get_connection
+    from scanner.ingest.universe import DynamicUniverseSelector, load_panel, load_stock_tickers
+
+    with get_connection() as conn:
+        panel = load_panel(conn)
+        if panel.close.empty:
+            console.print("[red]No pool data. Run `scanner ingest-universe` first.[/red]")
+            raise typer.Exit(1)
+        allowed = None if include_etfs else load_stock_tickers(conn)
+        if allowed is None and not include_etfs:
+            console.print("[yellow]ticker_reference is empty — ETFs are included. Run "
+                          "`scanner ingest-universe --reference` to filter them.[/yellow]")
+        sel = DynamicUniverseSelector(n_addv, d_addv, d_r,
+                                      allowed=frozenset(allowed) if allowed else None)
+        if persist:
+            sel.select(panel)
+            n = sel.persist(conn)
+            console.print(f"[dim]{n} membership rows written[/dim]")
+        top = sel.current(panel)
+    t = Table(title=f"Universe for next session — top {n_addv} by {d_addv}d ADDV "
+                    f"(data through {panel.dates[-1].date()})", box=box.SIMPLE)
+    t.add_column("#", justify="right"); t.add_column("Ticker"); t.add_column("ADDV ($M)", justify="right")
+    for i, (tkr, a) in enumerate(top.items(), 1):
+        t.add_row(str(i), tkr, f"{a / 1e6:,.0f}")
+    console.print(t)
+
+
+@app.command("backtest-agent")
+def backtest_agent_cmd(
+    delay: Annotated[int, typer.Option(help="1 = signal at close t-1, fill at open t; 0 = fill at signal close")] = 1,
+    n_addv: Annotated[int, typer.Option()] = 50,
+    d_addv: Annotated[int, typer.Option()] = 20,
+    d_r: Annotated[int, typer.Option()] = 20,
+    factors: Annotated[str, typer.Option(help="Comma list: relative_strength,residual_momentum,divergence,rotation,insiders")] = _FACTORS_DEFAULT,
+    combine: Annotated[str, typer.Option(help="equal | inverse_vol")] = "equal",
+    ic: Annotated[float, typer.Option(help="Assumed IC used to scale scores into expected returns")] = 0.05,
+    horizon: Annotated[int, typer.Option(help="Alpha horizon in trading days")] = 5,
+    book: Annotated[float, typer.Option(help="Gross book in dollars")] = 1_000_000.0,
+    adv_frac: Annotated[float, typer.Option(help="Max position as a fraction of ADDV (B_i)")] = 0.01,
+    cost_bps: Annotated[float, typer.Option(help="Average linear cost per dollar traded, bps")] = 10.0,
+    covariance: Annotated[str, typer.Option(help="diagonal | factor")] = "diagonal",
+    trade_every: Annotated[int, typer.Option(help="Re-optimise every N days")] = 1,
+    start: Annotated[Optional[str], typer.Option(help="First execution date YYYY-MM-DD")] = None,
+    end: Annotated[Optional[str], typer.Option(help="Last date YYYY-MM-DD")] = None,
+    include_etfs: Annotated[bool, typer.Option("--include-etfs", help="Allow ETFs/funds in the universe")] = False,
+    ic_horizon: Annotated[str, typer.Option(help="Comma list of holding periods (days) for the IC table")] = "1,5,20",
+) -> None:
+    """Walk-forward backtest of the dynamic multi-factor dollar-neutral agent."""
+    from scanner.db import get_connection
+    from scanner.backtest.agent_runner import run_agent_backtest
+
+    cfg = _agent_config(delay, n_addv, d_addv, d_r, factors, combine, ic, horizon, book,
+                        adv_frac, cost_bps, covariance, trade_every, start, end, include_etfs,
+                        tuple(int(h) for h in ic_horizon.split(",") if h.strip()))
+    with get_connection() as conn:
+        try:
+            res = run_agent_backtest(conn, cfg)
+        except RuntimeError as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(1)
+    m, d = res.metrics, res.daily
+
+    def pct(x): return "n/a" if x != x else f"{x * 100:+.2f}%"
+    def num(x, f="{:+.3f}"): return "n/a" if x != x else f.format(x)
+
+    t = Table(title=f"Agent backtest {res.run_id} — Delay-{cfg.delay}, "
+                    f"{d['date'].iloc[0]} → {d['date'].iloc[-1]} ({m.n_days} days)", box=box.SIMPLE)
+    t.add_column("Metric"); t.add_column("Value", justify="right")
+    for k, v in [
+        ("IC mean (headline)", num(m.ic_mean)), ("IC IR", num(m.ic_ir, "{:.2f}")),
+        (f"IC H1 / H2 (split {m.split_date})", f"{num(m.ic_h1)} / {num(m.ic_h2)}"),
+        ("Annualised return", pct(m.annual_return)), ("Sharpe (ann.)", num(m.sharpe, "{:.2f}")),
+        ("Max drawdown", pct(m.max_drawdown)), ("Avg daily turnover", f"{m.turnover:.1%}"),
+        ("Avg gross leverage", f"{m.avg_gross:.2f}"),
+        ("Cents per share (CPS)", num(m.cps, "{:.2f}")),
+        ("Total P&L / total cost", f"${m.total_pnl:,.0f} / ${m.total_cost:,.0f}"),
+    ]:
+        t.add_row(k, v)
+    console.print(t)
+
+    if m.horizon_ic:
+        h = Table(title="IC by holding period (non-overlapping; |t| < 2 = noise)", box=box.SIMPLE)
+        for c in ("Hold", "Periods", "IC", "H1", "H2", "t", "Bar"):
+            h.add_column(c, justify="right")
+        for hd, v in m.horizon_ic.items():
+            ok = v["h1"] > 0.05 and v["h2"] > 0.05
+            sig = v["t"] == v["t"] and abs(v["t"]) >= 2
+            bar = ("[green]PASS[/green]" if sig else "[yellow]pass, not significant[/yellow]") if ok \
+                else "[yellow]FAIL[/yellow]"
+            h.add_row(f"{hd}d", str(v["n"]), num(v["ic"]), num(v["h1"]), num(v["h2"]),
+                      num(v["t"], "{:+.2f}"), bar)
+        console.print(h)
+
+    passed = (m.ic_h1 > 0.05) and (m.ic_h2 > 0.05)
+    console.print(("[green]PASS[/green]" if passed else "[yellow]FAIL[/yellow]")
+                  + " — project bar is IC > 0.05 in both halves (1-day IC above).")
+    if m.survivorship_warning:
+        console.print("[yellow]Survivorship bias: pool includes yfinance / listed-only data — "
+                      "results overstate Sharpe.[/yellow]")
+    console.print(f"[dim]Saved to agent_backtest_runs / agent_backtest_daily (run_id={res.run_id})[/dim]")
+
+
+@app.command("agent-targets")
+def agent_targets_cmd(
+    n_addv: Annotated[int, typer.Option()] = 50,
+    d_addv: Annotated[int, typer.Option()] = 20,
+    d_r: Annotated[int, typer.Option()] = 20,
+    factors: Annotated[str, typer.Option()] = _FACTORS_DEFAULT,
+    combine: Annotated[str, typer.Option()] = "equal",
+    ic: Annotated[float, typer.Option()] = 0.05,
+    horizon: Annotated[int, typer.Option()] = 5,
+    book: Annotated[float, typer.Option()] = 1_000_000.0,
+    adv_frac: Annotated[float, typer.Option()] = 0.01,
+    cost_bps: Annotated[float, typer.Option()] = 10.0,
+    covariance: Annotated[str, typer.Option()] = "diagonal",
+    earnings_damper: Annotated[bool, typer.Option(help="Shrink alpha for names reporting within 7 days")] = True,
+    include_etfs: Annotated[bool, typer.Option("--include-etfs", help="Allow ETFs/funds in the universe")] = False,
+) -> None:
+    """Target dollar-neutral weights for the next session (Delay-1). Read-only — places no orders."""
+    from scanner.db import get_connection
+    from scanner.backtest.agent_runner import compute_targets
+
+    cfg = _agent_config(1, n_addv, d_addv, d_r, factors, combine, ic, horizon, book,
+                        adv_frac, cost_bps, covariance, 1, None, None, include_etfs)
+    with get_connection() as conn:
+        try:
+            out = compute_targets(conn, cfg, use_earnings_damper=earnings_damper)
+        except RuntimeError as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(1)
+    held = out[out["weight"] != 0]
+    t = Table(title=f"Agent targets — signal close {out.attrs['as_of']}, "
+                    f"{len(held)} positions, book ${book:,.0f}", box=box.SIMPLE)
+    for c in ("Ticker", "Weight", "Target $", "E[r]", "Cost", "Composite"):
+        t.add_column(c, justify="left" if c == "Ticker" else "right")
+    for tkr, r in held.iterrows():
+        colour = "green" if r.weight > 0 else "red"
+        t.add_row(tkr, f"[{colour}]{r.weight:+.2%}[/{colour}]", f"{r.target_dollars:+,.0f}",
+                  f"{r.expected_return * 1e4:+.1f} bp", f"{r.tcost * 1e4:.1f} bp", f"{r.composite:+.3f}")
+    console.print(t)
+    console.print(f"[dim]{(out['weight'] == 0).sum()} names zeroed (alpha below cost). "
+                  "Saved to agent_targets.[/dim]")
+
+
 def main() -> None:
     app()
 

@@ -39,6 +39,7 @@ scheduler_status: dict[str, Any] = {
     "last_theme_scan": None,
     "last_discovery": None,
     "last_accumulate_rs": None,
+    "last_universe_pool": None,
     "last_ingest_ok": None,
     "last_estimates_ok": None,
     "last_insiders_ok": None,
@@ -51,6 +52,7 @@ scheduler_status: dict[str, Any] = {
     "last_theme_scan_ok": None,
     "last_discovery_ok": None,
     "last_accumulate_rs_ok": None,
+    "last_universe_pool_ok": None,
 }
 
 # Module-level reference set by lifespan so api_status can query it.
@@ -76,6 +78,7 @@ _JOB_META = {
     "scan_themes":          ("scan-themes",          "last_theme_scan",      "last_theme_scan_ok"),
     "discovery":            ("discover",             "last_discovery",       "last_discovery_ok"),
     "accumulate_rs":        ("accumulate-rs",        "last_accumulate_rs",   "last_accumulate_rs_ok"),
+    "ingest_universe_pool": ("ingest-universe",      "last_universe_pool",   "last_universe_pool_ok"),
 }
 
 
@@ -557,6 +560,47 @@ def _job_accumulate_rs() -> None:
         _write_activity_log("accumulate-rs", _status, _message)
 
 
+def _job_universe_pool() -> None:
+    """Agent pool: fetch any trading days from the last 10 calendar days that are
+    not yet in universe_prices (normally 1 Massive call).  Research layer only."""
+    from datetime import date, timedelta
+    from scanner.db import get_connection
+    from scanner.ingest.prices import _get_massive_key
+    from scanner.ingest.universe import ingest_pool_massive
+
+    now = datetime.utcnow().isoformat()
+    if not is_market_open_today():
+        scheduler_status["last_universe_pool_ok"] = True
+        scheduler_status["last_universe_pool"] = now
+        _write_activity_log("ingest-universe", "success", "market closed — skipped")
+        return
+    key = _get_massive_key()
+    if not key:
+        scheduler_status["last_universe_pool_ok"] = False
+        scheduler_status["last_universe_pool"] = now
+        _write_activity_log("ingest-universe", "error", "MASSIVE_API_KEY not set")
+        return
+    _status, _message = "error", ""
+    try:
+        conn = get_connection()
+        try:
+            end = date.today()
+            out = ingest_pool_massive(conn, end - timedelta(days=10), end, key)
+        finally:
+            conn.close()
+        _status = "success"
+        _message = f"{out['days_fetched']} day(s) fetched, {out['rows_written']} rows"
+        scheduler_status["last_universe_pool_ok"] = True
+        logger.info("Universe pool job complete: %s", out)
+    except Exception as exc:
+        scheduler_status["last_universe_pool_ok"] = False
+        logger.error("Universe pool job failed: %s", exc)
+        _message = str(exc)[:200]
+    finally:
+        scheduler_status["last_universe_pool"] = datetime.utcnow().isoformat()
+        _write_activity_log("ingest-universe", _status, _message)
+
+
 def create_scheduler():
     """Create and return a configured AsyncIOScheduler."""
     from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -669,6 +713,16 @@ def create_scheduler():
         CronTrigger(day_of_week="sun", hour=6, minute=0, timezone="America/New_York"),
         id="discovery",
         name="discover",
+        replace_existing=True,
+    )
+
+    # Daily 6:30 PM ET — agent pool (after the 5 PM Massive jobs so they don't
+    # share the per-minute rate limit; market guard applied)
+    scheduler.add_job(
+        _job_universe_pool,
+        CronTrigger(hour=18, minute=30, timezone="America/New_York"),
+        id="ingest_universe_pool",
+        name="ingest-universe",
         replace_existing=True,
     )
 
