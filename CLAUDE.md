@@ -633,3 +633,49 @@ Walking back the assumption that all parents share one tradeable regime.
 
 Implementation note: `TRADEABLE_REGIMES` is per-parent in `scanner/signals/base.py`.
 Do not expand any parent's regime set without walk-forward IC evidence (same bar: H1 > 0.05 AND H2 > 0.05).
+
+## Dynamic Multi-Factor Agent (research layer, Dec 2026)
+
+Based on Kakushadze & Serur, "151 Trading Strategies" (Sec. 3.7, 3.18, App. A).
+**Separate from the validated scan.** It does not change scan labels, the regime gate,
+`VALIDATED_PARENTS`, `REGIME_MAP`, or the `prices` table. Existing signal modules are
+not modified; the alpha engine re-implements continuous, vectorised versions of them.
+
+### Modules
+- `scanner/ingest/universe.py` — pool ingest into `universe_prices` (Massive grouped daily,
+  one call per trading day, point-in-time so no survivorship bias; yfinance fallback reads
+  `config/universe_pool.txt`). `DynamicUniverseSelector`: top `n_addv` by ADDV
+  (`d_addv`-day mean of close×volume), re-ranked every `d_r` days using data through t-1 only.
+  Rankings persisted to `universe_membership`.
+- `scanner/signals/alpha_engine.py` — factors `relative_strength` (beta-adj 20d RS vs SPY),
+  `residual_momentum` (Sec. 3.7, 252d beta, 231d window skipping last 21d, / residual vol),
+  `divergence` (mean residual return on SPY-down days, 10d), `rotation` (20d+60d score of each
+  name's most-correlated SPDR sector ETF), `insiders` (net open-market P minus S, 90d by
+  filed_date, / ADDV; off by default). Each is ranked and demeaned across the active universe,
+  combined equal or inverse-vol (trailing factor-return vol only), z-scored, then mapped to
+  expected return with Grinold's rule `alpha = IC × sigma × sqrt(horizon) × z`.
+- `scanner/portfolio/optimizer.py` — linear cost `tau = zeta·sigma/ADDV` (zeta calibrated daily so
+  mean tau = 10 bps), filter `E_eff = sign(E)·max(|E|−tau, 0)`, dollar-neutral mean-variance
+  (`diagonal` or one-factor `factor` covariance), gross = 1, bounds `|H_i| <= B·ADDV_i`.
+- `scanner/backtest/agent_runner.py` — Delay-1 (signal close t-1, fill open t) and Delay-0
+  (signal and fill at close t). Metrics: IC (headline, H1/H2), annual return, Sharpe, max DD,
+  turnover, CPS. Tables: `agent_backtest_runs`, `agent_backtest_daily`, `agent_targets`.
+
+### CLI
+- `scanner ingest-universe [--days 725] [--source auto|massive|yfinance]` — Massive plan: ~2y history,
+  ~5 req/min (12.5 s spacing, 60 s back-off on 429).
+- `scanner ingest-universe --reference` — fills `ticker_reference` (Massive types CS + ADRC, active and
+  delisted). Universe is stocks-only by default; without this table the agent refuses to run unless
+  `--include-etfs` is passed. Top-ADDV lists are ~1/3 ETFs (QQQ, TQQQ, SOXL, SGOV...) otherwise.
+- `scanner universe [--n-addv 50 --d-addv 20 --d-r 20]`
+- `scanner backtest-agent [--delay 1] [--factors ...] [--combine equal|inverse_vol] [--covariance diagonal|factor]`
+- `scanner agent-targets` — next-session weights only; places no orders.
+
+### Invariants
+- Same promotion bar as everything else: IC > 0.05 in BOTH halves before any live use.
+- `earnings_dates` holds only the next date, so earnings is a live-only alpha damper
+  (`earnings_damper`), never a backtested factor.
+- `ic` (default 0.05) only scales alpha against cost; raising it trades more, it does not
+  create edge. Check the realised IC printed by `backtest-agent` before changing it.
+- Tests: `tests/test_agent.py` (synthetic data, includes no-lookahead tests for the
+  universe, the alpha engine and the full P&L path).
